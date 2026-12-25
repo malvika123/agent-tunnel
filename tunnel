@@ -23,6 +23,7 @@ import shutil
 import re
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import tomllib
@@ -603,6 +604,20 @@ def question_watcher(stop, room, echo):
 # --------------------------------------------------------------------------
 
 PALETTE = [36, 33, 35, 32, 34, 95, 92]
+
+# Alternating shades of near-black, so each member's messages read as their own
+# band. 232 is almost black and 255 almost white; these sit at the dark end and
+# step dark, light, dark, light so neighbours never share a shade.
+# Four shades rather than six: the dark end of the greyscale has room for
+# about four that are honestly distinguishable, and six would mean two members
+# sharing a shade while pretending otherwise. Past the fourth they cycle, and
+# the accent bar tells them apart.
+SHADES = [233, 239, 236, 242]
+TEXT_ON_SHADE = 252   # the sender line
+BODY_ON_SHADE = 249   # the message itself
+QUIET_ON_SHADE = 245  # asides, fixed rather than derived from the shade: a
+                      # value relative to the darkest band is unreadable on it
+
 USE_COLOUR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 
 
@@ -616,36 +631,78 @@ def dim(text):
     return f"\033[2m{text}\033[0m" if USE_COLOUR else text
 
 
+def width():
+    return max(48, min(120, shutil.get_terminal_size(fallback=(88, 24)).columns))
+
+
+def band(text, shade, ink, accent, bold=False):
+    """One line of a member's band: an accent bar, then text on that member's
+    shade, padded to the full width so the block reads as a solid colour."""
+    if not USE_COLOUR:
+        return text
+    room = width() - 2
+    padded = text[:room].ljust(room)
+    weight = "\033[1m" if bold else ""
+    return (f"\033[38;5;{accent}m\u258c\033[0m"
+            f"\033[48;5;{shade}m\033[38;5;{ink}m{weight} {padded}\033[0m")
+
+
+def wrapped(text, indent=""):
+    """Break a message to the band width, keeping its own line breaks."""
+    room = width() - 3 - len(indent)
+    out = []
+    for line in text.splitlines() or [""]:
+        if not line.strip():
+            out.append("")
+            continue
+        out.extend(indent + piece for piece in
+                   textwrap.wrap(line, room, break_long_words=False,
+                                 break_on_hyphens=False) or [""])
+    return out
+
+
 class Screen:
     """One writer for the whole room, so concurrent members cannot interleave
     half-lines into each other."""
 
-    def __init__(self, colours):
+    def __init__(self, colours, shades):
         self.lock = threading.Lock()
         self.colours = colours
+        self.shades = shades
 
     def say(self, text=""):
         with self.lock:
             print(text, flush=True)
 
     def message(self, sender, recipient, body, cap):
-        tag = paint(f"{sender} -> {recipient}", self.colours.get(sender, 37),
-                    bold=True)
-        clipped = ""
+        shade = self.shades.get(sender, SHADES[0])
+        accent = self.colours.get(sender, 37)
         body = body.strip()
+        clipped = ""
         if cap and len(body) > cap:
-            clipped = f"[... {len(body) - cap} more, see tunnel log]"
+            clipped = f"... {len(body) - cap} more, see tunnel log"
             body = body[:cap]
+
+        lines = [band(f"{sender} \u2192 {recipient}", shade, TEXT_ON_SHADE,
+                      accent, bold=True)]
+        lines += [band(line, shade, BODY_ON_SHADE, accent)
+                  for line in wrapped(body)]
+        if clipped:
+            lines.append(band(clipped, shade, QUIET_ON_SHADE, accent))
         with self.lock:
-            print(f"\n{tag}", flush=True)
-            for line in body.splitlines():
-                print(f"  {line}", flush=True)
-            if clipped:
-                print(f"  {dim(clipped)}", flush=True)
+            print("", flush=True)
+            for line in lines:
+                print(line, flush=True)
 
     def note(self, who, text):
+        """What a member said to us, as against what it sent the room: the
+        same band, quieter, so it is clearly not part of the conversation."""
+        shade = self.shades.get(who, SHADES[0])
+        accent = self.colours.get(who, 37)
         with self.lock:
-            print(dim(f"  [{who}] {text}"), flush=True)
+            for line in wrapped(text, indent=""):
+                print(band(f"{who}: {line}" if line else "", shade,
+                           QUIET_ON_SHADE, accent), flush=True)
 
 
 class Budget:
@@ -790,7 +847,10 @@ def run_live(a, leader, team, ctx_brief, roster_text, task):
     colours = {
         m.name: PALETTE[i % len(PALETTE)] for i, m in enumerate(everyone)
     }
-    screen = Screen(colours)
+    shades = {
+        m.name: SHADES[i % len(SHADES)] for i, m in enumerate(everyone)
+    }
+    screen = Screen(colours, shades)
     stop = threading.Event()
     # One turn is held back so the leader can always write the result, even if
     # the room is cut off mid-thought.
@@ -798,10 +858,12 @@ def run_live(a, leader, team, ctx_brief, roster_text, task):
     final = []
 
     screen.say(paint(f"room '{a.room}' — live", 36, bold=True))
+    # Show each member in their own band, so the shades mean something by the
+    # time the messages start arriving.
     for m in everyone:
         role = "leads" if m.is_leader else "works"
-        screen.say(f"  {paint(m.name, colours[m.name], bold=True)} "
-                   f"({m.kind}) {role}")
+        screen.say(band(f"{m.name} ({m.kind}) {role}", shades[m.name],
+                        TEXT_ON_SHADE, colours[m.name], bold=m.is_leader))
     screen.say(dim(f"  sandbox {a.sandbox} · {a.max_turns} turns · "
                    f"{a.minutes} min" +
                    (" · no human watching" if a.no_human else "")))
