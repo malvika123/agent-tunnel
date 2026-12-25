@@ -49,13 +49,26 @@ def log(msg):
 # --------------------------------------------------------------------------
 
 
-def connect():
+def connect(attempts=5):
+    """Open the room. Several processes and threads poll this file at once,
+    and SQLite can briefly refuse to open it under that load (CANTOPEN while
+    the WAL index is being set up), so a transient failure is retried rather
+    than raised: one unlucky poll should not kill a member."""
     os.makedirs(os.path.dirname(DB) or ".", exist_ok=True)
-    conn = sqlite3.connect(DB, timeout=15.0, isolation_level=None)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=15000")
-    conn.row_factory = sqlite3.Row
-    return conn
+    delay = 0.05
+    for attempt in range(attempts):
+        try:
+            conn = sqlite3.connect(DB, timeout=20.0, isolation_level=None)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=20000")
+            conn.row_factory = sqlite3.Row
+            return conn
+        except sqlite3.OperationalError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay)
+            delay *= 2
+    raise AssertionError("unreachable")
 
 
 def init_db():

@@ -133,8 +133,20 @@ do, what you already know, and what to send back. Include full file paths.
 If you end a turn without sending anything, the whole team stalls.
 
 Lead properly: split the work so two members never do the same thing, say who
-owns what, and judge what comes back rather than passing it along. Do the parts
-only you can do, but do not do your team's work for them.
+owns what, and judge what comes back rather than passing it along.
+
+You are a working member, not an overseer. Take a real share of the task and
+say in the same message which part is yours, so nobody duplicates it. This
+matters because of how turns work here: you can only act during your own turn,
+and your turn ends when you stop. Once you have sent the briefs you are asleep
+until somebody replies, so if you send briefs and stop, you have contributed
+nothing and cost the team a turn. Send the briefs and then, in that same turn,
+do your piece. With a small team especially, a leader who only hands out work
+is overhead.
+
+What is yours: the part that needs the judgement you were given the lead for,
+and anything you can settle faster yourself than by explaining it to someone
+else. What is not: the piece you just assigned to somebody.
 
 Do not be a postbox. Every hop through you costs the team a turn, and turns are
 limited. If one teammate's work needs to reach another, tell them to send it to
@@ -228,11 +240,33 @@ so the work has stopped unless you move it. Call check_messages and
 read_transcript to see where things stand, then either send a teammate their
 next brief, or finish with {done} if the task is done."""
 
+# What a member may actually do differs by CLI, not just by sandbox: Claude
+# Code is given no shell in read mode, while Codex keeps a shell that its own
+# sandbox stops from writing. Telling every member the same thing made Codex
+# believe it could not run anything, so a whole run produced no measurements.
 SANDBOX_WORDS = {
-    "read": "you may read and search files, but you may NOT change anything "
-            "and you may NOT run commands. If the work genuinely needs a "
-            "command run, say so and stop rather than working around it.",
-    "write": "you may read, change, and create files in the working directory.",
+    ("read", "shell"):
+        "you may read and search files, and run commands that change nothing "
+        "(grep, tests and tools that only read). You may NOT create, change "
+        "or delete any file. If a step genuinely needs a write, say so and "
+        "stop rather than working around it.",
+    ("read", "noshell"):
+        "you may read and search files, but you have no shell: you cannot run "
+        "commands at all. If the work needs something run, say so and ask a "
+        "teammate who can, rather than guessing the result.",
+    ("write", "shell"):
+        "you may read, change and create files in the working directory, and "
+        "run commands.",
+    ("write", "noshell"):
+        "you may read, change and create files in the working directory, and "
+        "run commands.",
+    ("read", "unenforced"):
+        "you are asked to read and search only, and to change nothing. Your "
+        "CLI's sandbox is not set by this runner, so this is a rule you are "
+        "being trusted to keep, not a wall. Keep it.",
+    ("write", "unenforced"):
+        "you may read, change and create files in the working directory, and "
+        "run commands.",
 }
 
 
@@ -379,6 +413,17 @@ class Member:
             if self.no_human:
                 e["TUNNEL_NO_HUMAN"] = "1"
         return e
+
+    def reach(self):
+        """What this member can actually do, given its CLI and sandbox."""
+        if self.plumbing == "claude-json":
+            # Read mode withholds Bash from the allowlist; write mode grants it.
+            kind = "shell" if self.sandbox == "write" else "noshell"
+        elif self.plumbing == "codex-config":
+            kind = "shell"          # its own sandbox stops the writing
+        else:
+            kind = "unenforced"     # we do not control this CLI's sandbox
+        return SANDBOX_WORDS[(self.sandbox, kind)]
 
     def tunnel_tools(self):
         tools = [
@@ -619,6 +664,18 @@ class Budget:
             return self.left
 
 
+POLL_SECONDS = 1.0
+
+
+def waiting_count(name):
+    """unread_count, but a momentary database hiccup reads as 'nothing yet'
+    rather than taking the member down."""
+    try:
+        return mb.unread_count(name)
+    except Exception:
+        return 0
+
+
 def feed_loop(room, stop, screen, cap, start_id):
     """Tail the mailbox and print messages the moment they land."""
     last = start_id
@@ -630,12 +687,24 @@ def feed_loop(room, stop, screen, cap, start_id):
         for m in fresh:
             screen.message(m["sender"], m["recipient"], m["body"], cap)
             last = m["id"]
-        stop.wait(0.4)
+        stop.wait(POLL_SECONDS)
 
 
 def member_loop(m, ctx):
-    """One member's whole working life: get briefed, then work whenever
-    somebody sends you something."""
+    """One member's whole working life, with nothing allowed to escape: a
+    thread that dies on an exception takes that member out of the room
+    silently, leaving a traceback in the middle of the conversation and a
+    team that is quietly one short."""
+    try:
+        member_work(m, ctx)
+    except Exception as exc:
+        ctx["screen"].note(m.name, f"dropped out: {type(exc).__name__}: {exc}")
+        if m.is_leader:
+            ctx["screen"].note(m.name, "the leader is gone; stopping the room")
+            ctx["stop"].set()
+
+
+def member_work(m, ctx):
     stop, screen, budget = ctx["stop"], ctx["screen"], ctx["budget"]
     idle_after = ctx["idle_after"]
 
@@ -650,16 +719,16 @@ def member_loop(m, ctx):
             # costs real tokens. The leader also wakes if the room goes quiet,
             # since it is the only one who can restart a stalled team.
             quiet = 0.0
-            while not stop.is_set() and mb.unread_count(m.name) == 0:
+            while not stop.is_set() and waiting_count(m.name) == 0:
                 if m.is_leader and quiet >= idle_after:
                     break
-                stop.wait(0.5)
-                quiet += 0.5
+                stop.wait(POLL_SECONDS)
+                quiet += POLL_SECONDS
             if stop.is_set():
                 break
             prompt = (
                 ctx["brief"](m) if not m.started
-                else ctx["nudge"] if mb.unread_count(m.name) > 0
+                else ctx["nudge"] if waiting_count(m.name) > 0
                 else ctx["idle"]
             )
         else:
@@ -850,19 +919,17 @@ def cmd_team(a):
         + (" - the leader" if m.is_leader else "")
         for m in everyone
     )
-    sandbox_words = SANDBOX_WORDS[a.sandbox]
-
     def brief_for(m):
         if m.is_leader:
             text = LEADER_BRIEF.format(
                 me=m.name, team=roster_text, task=task, done=DONE,
-                sandbox=sandbox_words,
+                sandbox=m.reach(),
                 ask=ASK_CLAUSE_NONE if a.no_human else ASK_CLAUSE,
             )
         else:
             text = WORKER_BRIEF.format(
                 me=m.name, leader=leader.name, team=roster_text, task=task,
-                sandbox=sandbox_words,
+                sandbox=m.reach(),
             )
         if a.live:
             text += "\n" + LIVE_CLAUSE.format(me=m.name)
@@ -891,7 +958,7 @@ def run_turns(a, leader, team, brief_for, task):
 
     print(f"room '{a.room}' | leader {leader.name} ({leader.kind}) | "
           f"team {', '.join(f'{m.name} ({m.kind})' for m in team)}")
-    print(f"sandbox {a.sandbox}: {SANDBOX_WORDS[a.sandbox]}")
+    print(f"sandbox {a.sandbox}")
     print(f"budget: {a.max_turns} turns, {a.minutes} minutes"
           + (" | no human watching" if a.no_human else ""))
     print(f"task: {task}\n", flush=True)
