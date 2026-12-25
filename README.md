@@ -110,7 +110,7 @@ as strangers. That is how you get a team of four out of two installed CLIs.
 | `--leader KIND[:NAME]` | who leads |
 | `--team KIND[:NAME],...` | everyone else |
 | `--effort low\|medium\|high\|xhigh` | the level everyone starts at |
-| `--sandbox read\|write` | whether members may change files |
+| `--sandbox read\|write` | `read` withholds shell and edit tools; `write` grants both |
 | `--max-turns N`, `--minutes N` | hard caps |
 | `--idle SECONDS` | how long the room may go quiet before the leader is woken |
 | `--no-human` | nobody is watching; the leader decides alone |
@@ -155,6 +155,10 @@ the question appears in your terminal:
 Answer and the leader carries on mid-turn. Press Enter and it is told to use
 its judgement and to say so afterwards. Members cannot reach you; they have to
 convince the leader it is worth your attention.
+
+`read` withholds the shell as well as the edit tools, because a shell *is* an
+edit tool: `echo > file` changes a file as surely as an editor does. A member
+that needs to run commands belongs in `write`, which says plainly what it is.
 
 **The leader is not a safety gate.** It is an LLM. It can be argued out of
 asking, and it cannot see what its teammates do — only what they report. A

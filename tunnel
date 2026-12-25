@@ -227,7 +227,9 @@ read_transcript to see where things stand, then either send a teammate their
 next brief, or finish with {done} if the task is done."""
 
 SANDBOX_WORDS = {
-    "read": "you may read and search anything, but you may NOT change files.",
+    "read": "you may read and search files, but you may NOT change anything "
+            "and you may NOT run commands. If the work genuinely needs a "
+            "command run, say so and stop rather than working around it.",
     "write": "you may read, change, and create files in the working directory.",
 }
 
@@ -321,8 +323,13 @@ def load_agents():
     return spec
 
 
-WORK_TOOLS_READ = ["Read", "Grep", "Glob", "Bash"]
-WORK_TOOLS_WRITE = WORK_TOOLS_READ + ["Write", "Edit"]
+# Read mode deliberately withholds Bash. A shell is a write tool: `echo > f`
+# changes a file as surely as Edit does, so leaving Bash in the read allowlist
+# made "may not change files" untrue for any CLI whose sandbox we do not
+# otherwise constrain. Members that need to run commands belong in write mode,
+# which says plainly what it is.
+WORK_TOOLS_READ = ["Read", "Grep", "Glob"]
+WORK_TOOLS_WRITE = WORK_TOOLS_READ + ["Bash", "Write", "Edit"]
 
 SHELL_PLUMBING = """
 How to reach your team: run these in your shell.
