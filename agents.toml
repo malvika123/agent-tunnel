@@ -1,0 +1,92 @@
+# How to run one headless turn of an agent CLI.
+#
+# Add your own LLM by copying a block. Nothing here is special-cased in the
+# code beyond `plumbing`, so a CLI that can (a) take a prompt and print an
+# answer and (b) resume a session is enough to seat it at the table.
+#
+# Placeholders, substituted per turn:
+#   {prompt}   the brief or nudge for this turn
+#   {session}  this member's session id, for keeping its memory across turns
+#   {sandbox}  splices in this agent's read/write flags, below
+#   {plumbing} splices in whatever the plumbing style needs
+#   {effort}   splices in the flags for the effort level the agents chose
+#
+# {sandbox} and {plumbing} splice a list of arguments in at exactly that spot.
+# Put them where your CLI wants its flags: Codex refuses options placed after
+# `resume <id> <prompt>`, Claude Code does not mind. Leave them out and the
+# arguments are appended at the end.
+#
+# plumbing — how the member is told about the tunnel:
+#   claude-json   pass an inline MCP server with --mcp-config (Claude Code)
+#   codex-config  override the registered MCP server's env with -c (Codex)
+#   env           no MCP: identity goes in the environment and the member is
+#                 told to use the `tunnel` command in its shell. Works for any
+#                 agent that can run shell commands. Start here for a new CLI.
+#
+# session_from — a regex capturing the session id from the CLI's own output,
+# for CLIs that mint their own. Omit it if we should generate one instead.
+
+[claude]
+new      = ["claude", "-p", "{prompt}", "--output-format", "text",
+            "--session-id", "{session}", "{sandbox}", "{plumbing}",
+            "{effort}"]
+resume   = ["claude", "-p", "{prompt}", "--output-format", "text",
+            "--resume", "{session}", "{sandbox}", "{plumbing}", "{effort}"]
+plumbing = "claude-json"
+read     = ["--permission-mode", "manual"]
+write    = ["--permission-mode", "bypassPermissions"]
+
+# What each effort level means for this CLI. Agents pick the level with
+# set_effort; this is where a level becomes real flags. Put a cheaper model
+# on the low rung if you want cost to drop as well as reasoning.
+[claude.effort]
+low    = ["--effort", "low"]
+medium = ["--effort", "medium"]
+high   = ["--effort", "high"]
+xhigh  = ["--effort", "xhigh"]
+
+[codex]
+new      = ["codex", "exec", "--skip-git-repo-check", "{sandbox}",
+            "{plumbing}", "{effort}", "{prompt}"]
+resume   = ["codex", "exec", "--skip-git-repo-check", "{sandbox}",
+            "{plumbing}", "{effort}", "resume", "{session}", "{prompt}"]
+plumbing = "codex-config"
+read     = ["-s", "read-only"]
+write    = ["-s", "workspace-write"]
+session_from = "session id:\\s*([0-9a-fA-F-]{36})"
+
+[codex.effort]
+low    = ["--effort", "low"]
+medium = ["--effort", "medium"]
+high   = ["--effort", "high"]
+xhigh  = ["--effort", "xhigh"]
+
+# ---------------------------------------------------------------------------
+# Examples for other CLIs. Untested here: no such CLI is installed on this
+# machine. Uncomment, correct the flags against your CLI's --help, and it will
+# be seated like any other member.
+# ---------------------------------------------------------------------------
+
+# [gemini]
+# new      = ["gemini", "--prompt", "{prompt}", "--yolo"]
+# resume   = ["gemini", "--prompt", "{prompt}", "--yolo"]
+# plumbing = "env"
+# read     = []
+# write    = []
+
+# [aider]
+# new      = ["aider", "--message", "{prompt}", "--yes", "--no-auto-commits"]
+# resume   = ["aider", "--message", "{prompt}", "--yes", "--no-auto-commits",
+#             "--restore-chat-history"]
+# plumbing = "env"
+# read     = []
+# write    = []
+
+# A local model through Ollama. It has no shell and no MCP, so it can only
+# talk, not act: fine for a critic or a note-taker, useless as a builder.
+# [ollama]
+# new      = ["ollama", "run", "llama3.2", "{prompt}"]
+# resume   = ["ollama", "run", "llama3.2", "{prompt}"]
+# plumbing = "none"
+# read     = []
+# write    = []

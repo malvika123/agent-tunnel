@@ -1,0 +1,9 @@
+# the room itself: local chatter, never shared
+mailbox.db
+mailbox.db-wal
+mailbox.db-shm
+
+__pycache__/
+*.py[cod]
+.DS_Store
+tunnel.bak
