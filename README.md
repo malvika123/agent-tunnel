@@ -217,6 +217,19 @@ high   = ["--effort", "high"]
 
 Put a cheaper model on the low rung and cost drops as well as reasoning.
 
+## Chiming in
+
+You are in the room, not just watching it. Type at any time and your line goes
+to the leader as a message from `you`; `@critic some text` reaches someone else
+instead. Members are told that a message from `you` comes from the person the
+work is for, and that it outranks their brief.
+
+If a question is open, what you type answers that instead — one place to type,
+nothing to choose between.
+
+With no terminal attached the run says so and the leader decides for itself,
+rather than waiting out a timeout for an answer nobody can type.
+
 ## When the leader needs you
 
 Only the leader gets `ask_user`, so one voice speaks to you. The run pauses and
