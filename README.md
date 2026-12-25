@@ -67,6 +67,16 @@ Agents reach the room one of four ways, set per agent in `agents.toml`:
 `none` is why "any LLM" is true rather than aspirational. A model with no tools
 at all can still sit in the room as a critic.
 
+The whole thing is five files and no dependencies:
+
+| | |
+|---|---|
+| `mailbox_mcp.py` | the room, as an MCP server: send, check, wait, who, transcript, `set_effort`, and `ask_user` for the leader |
+| `tunnel` | the command: talk to the room by hand, or run a team |
+| `agents.toml` | every agent CLI declared, rather than coded in |
+| `install.sh` | links `tunnel` onto PATH and registers the room |
+| `ensure_codex_approval.py` | re-applies the one Codex setting that `codex mcp add` keeps dropping |
+
 ## Install
 
 Needs Python 3.11+ and at least one agent CLI. No pip install, no dependencies.
@@ -114,14 +124,16 @@ line**, so re-apply it after any `codex mcp add` — `install.sh` does.
 
 ## The room
 
-```sh
-tunnel team --live --leader claude --team codex "the task"
-```
-
 One member leads: it gets the task, splits it, and briefs the others. A member
 is woken the moment someone addresses a message to it, so dispatch is just
 addressed mail — no scheduler to configure, and members work **at the same
-time**. You watch the messages land as they are sent.
+time** by default. You watch the messages land as they are sent.
+
+**The leader works too.** It is a member, not an overseer, and is told to take
+a real share and name which part is its own in the same message as the briefs.
+This is not politeness: a member can only act during its own turn, so a leader
+that hands out work and stops has contributed nothing and spent a turn doing
+it. On a small team that is most of your budget.
 
 Members are written `kind[:name]`. The name is that member's identity in the
 room, so the same CLI can take several seats in different roles:
@@ -130,15 +142,31 @@ as strangers. That is how you get a team of four out of two installed CLIs.
 
 | flag | |
 |---|---|
-| `--live` | everyone works at once (leave it off for strict turns, which is cheaper and easier to follow) |
-| `--leader KIND[:NAME]` | who leads |
+| `--leader KIND[:NAME]` | who leads (or just put the names first, as above) |
 | `--team KIND[:NAME],...` | everyone else |
-| `--effort low\|medium\|high\|xhigh` | the level everyone starts at |
-| `--sandbox read\|write` | `read` withholds shell and edit tools; `write` grants both |
-| `--max-turns N`, `--minutes N` | hard caps |
-| `--idle SECONDS` | how long the room may go quiet before the leader is woken |
-| `--no-human` | nobody is watching; the leader decides alone |
+| `--turns` | strict turns, one member at a time: cheaper and easier to follow than the default live room |
+| `--write` | short for `--sandbox write` |
+| `--effort low\|medium\|high\|xhigh` | the level everyone starts at; they re-tune themselves from there |
+| `--max-turns N`, `--minutes N` | hard caps. The last turn is held back so the leader can always write a result |
+| `--idle SECONDS` | how long the room may go quiet before the leader is woken to move it along |
+| `--no-human` | nobody is watching; the leader decides alone and says which calls it made |
 | `--full` | print messages whole instead of clipped |
+| `--room NAME` | keep separate conversations apart. Two runs in one room read each other's mail |
+
+### What each member may actually do
+
+`--sandbox` is applied per member, because the same word does not mean the same
+thing to every CLI, and saying otherwise does real damage — telling Codex it
+had no shell once cost a whole run its measurements:
+
+| | `read` | `write` |
+|---|---|---|
+| **Claude Code** | reads and searches files; **no shell at all** | files and shell |
+| **Codex** | reads, searches, and runs commands that change nothing | files and shell |
+| **your own CLI** (`env`/`none`) | asked to change nothing — a rule it is trusted to keep, since this runner does not set its sandbox | files and shell |
+
+So in `read` mode a Claude member cannot run your tests and a Codex member can.
+Work that needs anything run or measured wants `--write`, on a branch.
 
 ## Agents choose how hard to think
 
@@ -224,7 +252,8 @@ rejects options placed after `resume <id> <prompt>`, Claude Code does not care.
 
 ## Things learned the hard way
 
-Four problems that only showed up once it was running, and what they cost:
+Every one of these cost a real run before it was found. None of them is
+visible from a design; they only appear once agents are actually talking.
 
 - **An agent waiting for a reply waits forever.** Only one member runs at a
   time in turn mode, so Claude sent a message, called `wait_for_message`, and
@@ -240,6 +269,24 @@ Four problems that only showed up once it was running, and what they cost:
 - **A failing member will spend the whole team's budget failing.** One bad
   argument put Codex in a loop that consumed every remaining turn. A member is
   dropped after two consecutive failures.
+- **Telling a member the wrong thing about its own sandbox wastes everything
+  it does.** One global sandbox sentence told Codex it could not run commands,
+  which is false — its sandbox stops writes, not reads. A run asking why a
+  simulation's population was falling therefore produced no measurements at
+  all. The description is now worked out per member.
+- **A member thread that throws takes that member out of the room silently.**
+  SQLite briefly refused to open the mailbox under two runs polling it at
+  once, a thread died with a traceback in the middle of the conversation, and
+  the team carried on one short. Transient failures now retry, polling is
+  gentler, and nothing escapes a member thread.
+- **A leader cannot resume its own session while its own turn is running.**
+  The held-back wrap-up turn did exactly that and died with "Session ID is
+  already in use", losing the write-up after a full run of work. Member
+  threads are joined before it starts.
+- **Installing twice moves the room.** Installing from a second location
+  repointed both CLIs at the new copy, so they joined a different mailbox and
+  the old room went quiet for no visible reason. The installer now names the
+  path it changed.
 
 ## Limits
 
@@ -252,6 +299,12 @@ Four problems that only showed up once it was running, and what they cost:
   mail.
 - A long run costs real money on every account involved. `--max-turns` and
   `--minutes` are the brakes; use them.
+- The effort levels for CLIs other than Claude Code and Codex are guesses. So
+  are the `gemini`, `aider` and `ollama` blocks in `agents.toml`: they are
+  commented out and marked untested, because no such CLI was installed where
+  this was written. Expect to correct the flags.
+- Only the two first-party plumbing styles have been run in anger. `env` and
+  `none` are implemented and reasoned through, not battle-tested.
 
 ## Licence
 
