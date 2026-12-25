@@ -72,10 +72,20 @@ at all can still sit in the room as a critic.
 Needs Python 3.11+ and at least one agent CLI. No pip install, no dependencies.
 
 ```sh
-git clone https://github.com/malvika123/agent-tunnel
-cd agent-tunnel
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/malvika123/agent-tunnel/main/install.sh | sh
 ```
+
+Or clone it first, if you would rather read a script before running it —
+which is the right instinct with any `curl | sh`:
+
+```sh
+git clone https://github.com/malvika123/agent-tunnel
+cd agent-tunnel && ./install.sh
+```
+
+Either way it lands in `~/.agent-tunnel` (or stays in your clone), links
+`tunnel` into `~/.local/bin`, and registers the room with whichever agent CLIs
+it finds. Set `TUNNEL_HOME` or `TUNNEL_BIN` to put it somewhere else.
 
 That links `tunnel` onto your PATH, registers the room with the CLIs it finds,
 and applies the one Codex setting described below. Then:
