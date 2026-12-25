@@ -175,6 +175,11 @@ decision that is theirs: which way to go, whether to do something hard to
 undo, something only they know. Everything else you settle yourself or with
 your team. Teammates who want to ask the human must message you, and you
 decide whether it is worth their attention.
+
+The human is watching the room and may send a message at any time, without
+being asked, as 'you'. Treat it as coming from the person the work is for: it
+outranks your plan. Read it, say what you are changing because of it, and tell
+whoever needs to know.
 """
 
 ASK_CLAUSE_NONE = """
@@ -211,6 +216,9 @@ at a time, so nothing can arrive while you are running. Send and stop.
 Stay in your lane. Do the piece you were given, say so if you think it is the
 wrong piece, and do not quietly take over someone else's. If you need the
 human, ask {leader}: you cannot reach them yourself.
+
+A message from 'you' is the human, who is watching and may chime in unasked.
+It outranks your brief: act on it, and tell {leader} what changed.
 
 You can change how hard you think with set_effort on yourself. If the work you
 were handed is heavier than the level you are on — you are reasoning carefully
@@ -569,14 +577,17 @@ def parse_member(spec, known):
     if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
         sys.exit(f"bad member name '{name}': letters, digits, _ and - only")
     return kind, name
+HUMAN = "you"
+
+
 def question_watcher(stop, room, echo):
-    """Put the leader's questions to the human while an agent is running."""
+    """Show the leader's questions as they are asked. Answering them is the
+    typing loop's job: two threads reading stdin would fight over it."""
+    seen = set()
     while not stop.is_set():
-        try:
-            q = mb.pending_question()
-        except Exception:
-            q = None
-        if q:
+        q = patiently(mb.pending_question)
+        if q and q["id"] not in seen:
+            seen.add(q["id"])
             echo("")
             echo("=" * 66)
             echo(f"  {q['asker']} is asking you:")
@@ -584,19 +595,58 @@ def question_watcher(stop, room, echo):
             for line in q["text"].splitlines():
                 echo(f"  {line}")
             echo("=" * 66)
-            echo("  Your answer (one line, or just Enter to let it decide):")
-            try:
-                answer = sys.stdin.readline().strip()
-            except Exception:
-                answer = ""
-            if not answer:
-                answer = (
+            echo("  Type your answer, or just Enter to let it decide.")
+        stop.wait(0.5)
+
+
+def typing_loop(stop, screen, leader_name, names):
+    """Your line into the room.
+
+    Anything you type goes to the team as a message from '%s', whether or not
+    anybody asked you. If a question is open your line answers that instead,
+    so there is one place to type and no guessing which.
+    """ % HUMAN
+    while not stop.is_set():
+        try:
+            line = sys.stdin.readline()
+        except Exception:
+            return
+        if line == "":                      # stdin closed: nobody is typing
+            return
+        line = line.strip()
+        if not line:
+            q = patiently(mb.pending_question)
+            if q:
+                mb.answer_question(
+                    q["id"],
                     "No answer given. Use your own judgement, and say in your "
-                    "final answer that you decided this one yourself."
+                    "final answer that you decided this one yourself.",
                 )
-            mb.answer_question(q["id"], answer)
-            echo("  ...sent. Back to work.\n")
-        stop.wait(1.0)
+                screen.note(HUMAN, "left it to the leader's judgement")
+            continue
+
+        q = patiently(mb.pending_question)
+        if q:
+            mb.answer_question(q["id"], line)
+            screen.note(HUMAN, f"answered {q['asker']}")
+            continue
+
+        to = leader_name
+        if line.startswith("@"):
+            target, _, rest = line[1:].partition(" ")
+            if target in names and rest.strip():
+                to, line = target, rest.strip()
+            elif target in names:
+                screen.note(HUMAN, f"nothing to say to {target}")
+                continue
+            else:
+                screen.note(
+                    HUMAN,
+                    f"no '{target}' in this room — try one of: "
+                    f"{', '.join(names)}",
+                )
+                continue
+        patiently(mb.post_as, HUMAN, to, line)
 
 
 # --------------------------------------------------------------------------
@@ -759,6 +809,27 @@ def feed_loop(room, stop, screen, cap, start_id):
         stop.wait(POLL_SECONDS)
 
 
+def describe_fds():
+    """What this process has open, for when it runs out. EMFILE killed a live
+    run and could not be reproduced afterwards; without this there is nothing
+    to go on the next time."""
+    try:
+        import collections
+        out = subprocess.run(["lsof", "-p", str(os.getpid())],
+                             capture_output=True, text=True, timeout=10)
+        lines = out.stdout.splitlines()[1:]
+        kinds = collections.Counter(
+            (line.split()[4] if len(line.split()) > 4 else "?") for line in lines
+        )
+        top = ", ".join(f"{k} {v}" for k, v in kinds.most_common(4))
+        return f"{len(lines)} open files ({top})"
+    except Exception:
+        try:
+            return f"{len(os.listdir('/dev/fd'))} open files"
+        except Exception:
+            return "could not count open files"
+
+
 def member_loop(m, ctx):
     """One member's whole working life, with nothing allowed to escape: a
     thread that dies on an exception takes that member out of the room
@@ -814,7 +885,19 @@ def member_work(m, ctx):
             stop.set()
             break
 
-        out, err, code = m.turn(prompt)
+        try:
+            out, err, code = m.turn(prompt)
+        except OSError as exc:
+            # Running out of descriptors or memory while starting an agent is
+            # a condition of the moment, not a reason to lose a member for the
+            # rest of the run. Wait for whatever was hogging them to finish and
+            # take the turn again.
+            failures += 1
+            screen.note(m.name, f"could not start: {exc}; {describe_fds()}")
+            if failures >= 3:
+                raise
+            stop.wait(5.0 * failures)
+            continue
         if stop.is_set():
             break
         if code != 0:
@@ -850,6 +933,8 @@ def run_live(a, leader, team, ctx_brief, roster_text, task):
     shades = {
         m.name: SHADES[i % len(SHADES)] for i, m in enumerate(everyone)
     }
+    colours[HUMAN] = 97          # bright white: you are not one of the agents
+    shades[HUMAN] = 236
     screen = Screen(colours, shades)
     stop = threading.Event()
     # One turn is held back so the leader can always write the result, even if
@@ -868,7 +953,11 @@ def run_live(a, leader, team, ctx_brief, roster_text, task):
                    f"{a.minutes} min" +
                    (" · no human watching" if a.no_human else "")))
     screen.say(dim(f"  task: {task}"))
-    screen.say(dim("  ctrl-c to stop\n"))
+    if a.no_human:
+        screen.say(dim("  ctrl-c to stop\n"))
+    else:
+        screen.say(dim(f"  type to chime in (goes to {leader.name}), "
+                       f"@name to reach someone else, ctrl-c to stop\n"))
 
     ctx = {
         "stop": stop,
@@ -889,9 +978,13 @@ def run_live(a, leader, team, ctx_brief, roster_text, task):
                          daemon=True)
     ]
     if not a.no_human:
+        names = [m.name for m in everyone]
         threads.append(threading.Thread(
             target=question_watcher, args=(stop, a.room, screen.say),
             daemon=True))
+        threads.append(threading.Thread(
+            target=typing_loop,
+            args=(stop, screen, leader.name, names), daemon=True))
     for m in everyone:
         th = threading.Thread(target=member_loop, args=(m, ctx), daemon=True)
         member_threads.append(th)
@@ -900,20 +993,35 @@ def run_live(a, leader, team, ctx_brief, roster_text, task):
         t.start()
 
     reason = "finished"
+    interrupted = False
     try:
         if not stop.wait(a.minutes * 60):
             reason = f"out of time ({a.minutes} minutes)"
-            stop.set()
     except KeyboardInterrupt:
         reason = "stopped by you"
-        stop.set()
+        interrupted = True
+    stop.set()
 
     # Wait for the members to actually stop before anything else uses them.
     # The leader's wrap-up turn resumes its session, and a session cannot be
     # resumed while its own thread still has a turn in flight: doing so failed
     # with "Session ID is already in use" and lost the write-up.
-    for t in member_threads:
-        t.join(timeout=max(30, leader.timeout))
+    #
+    # Someone who pressed ctrl-c wants out now, not in ten minutes, so do not
+    # hold them while a turn finishes: the members are daemon threads and the
+    # conversation is already saved.
+    try:
+        for t in member_threads:
+            t.join(timeout=2.0 if interrupted else max(30, leader.timeout))
+    except KeyboardInterrupt:
+        interrupted = True
+
+    if interrupted:
+        screen.say("")
+        screen.say(paint("=== stopped ===", 33, bold=True))
+        screen.say(dim(f"Full conversation:  {os.path.join(HERE, 'tunnel')} "
+                       f"log --room {a.room}"))
+        return
 
     # Let the feed drain so nothing said at the end is lost.
     time.sleep(1.0)
@@ -984,6 +1092,12 @@ def cmd_team(a):
     if not task:
         sys.exit("give me a task")
 
+    # With no terminal there is nobody to type, so the leader would ask a
+    # question and wait out the whole timeout for an answer that cannot come.
+    if not a.no_human and not sys.stdin.isatty():
+        print("no terminal to type into, so the leader will decide for itself")
+        a.no_human = True
+
     as_agent("runner", a.room)
     leader, team = build_team(a)
     everyone = [leader] + team
@@ -1045,8 +1159,15 @@ def run_turns(a, leader, team, brief_for, task):
 
     stop = threading.Event()
     if not a.no_human:
+        plain = Screen({}, {})
+        names = [m.name for m in everyone]
         threading.Thread(target=question_watcher,
                          args=(stop, a.room, print), daemon=True).start()
+        threading.Thread(target=typing_loop,
+                         args=(stop, plain, leader.name, names),
+                         daemon=True).start()
+        print(f"type to chime in (goes to {leader.name}), @name for someone "
+              f"else\n")
 
     deadline = time.monotonic() + a.minutes * 60
     try:
@@ -1300,7 +1421,12 @@ def main(argv=None):
         a.sandbox = "write"
     if hasattr(a, "turns"):
         a.live = not a.turns
-    a.fn(a)
+    try:
+        a.fn(a)
+    except KeyboardInterrupt:
+        # Ctrl-C is how people stop this. It should never look like a crash.
+        print("\nstopped.")
+        sys.exit(130)
 
 
 if __name__ == "__main__":
