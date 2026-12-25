@@ -988,6 +988,9 @@ def cmd_agents(a):
 
 COMMANDS = ("send", "read", "log", "who", "reset", "agents", "team")
 
+# Switches that take no value, so scanning for member names can step over them.
+BOOL_FLAGS = ("--write", "--live", "--turns", "--fresh", "--no-human", "--full")
+
 
 def simple_form(argv):
     """`tunnel "do the thing"` should work like `claude` does: one word, then
@@ -1019,7 +1022,55 @@ def simple_form(argv):
             i += 1
     if not rest:
         sys.exit("give me a task, or run `tunnel` on its own")
-    return globals_ + ["team", "--fresh"] + rest
+
+    # Names come before the task: the first is the leader, the rest the team.
+    #   tunnel claude codex "task"
+    #   tunnel claude codex:builder codex:critic "task"
+    # A word only counts as a member if agents.toml actually defines its kind,
+    # so a task beginning with an ordinary word is never mistaken for a name.
+    kinds = set(load_agents())
+    names, flags, i = [], [], 0
+    while i < len(rest):
+        word = rest[i]
+        if word in BOOL_FLAGS:            # a switch cannot hide a name
+            flags.append(word)
+        elif word.split(":", 1)[0] in kinds:
+            names.append(word)
+        else:
+            break
+        i += 1
+    task = rest[i:]
+
+    picked = []
+    if names:
+        picked += ["--leader", names[0]]
+        if len(names) > 1:
+            picked += ["--team", ",".join(names[1:])]
+        else:
+            # One name is a leader with nobody to lead. Pair it with another
+            # kind, since a team of one that talks to itself is just that CLI.
+            mate = next((k for k in kinds if k != names[0].split(":", 1)[0]),
+                        None)
+            if not mate:
+                sys.exit(
+                    f"'{names[0]}' is the only kind agents.toml defines, so "
+                    f"there is nobody to work with. Name a second member."
+                )
+            picked += ["--team", mate]
+
+    if not task:
+        print(f"What should {names[0] if names else 'the team'} work on?"
+              "  (ctrl-c to stop)")
+        try:
+            typed = input("> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            sys.exit(0)
+        if not typed:
+            sys.exit("nothing to do")
+        task = [typed]
+
+    return globals_ + ["team", "--fresh"] + flags + picked + task
 
 
 def main(argv=None):

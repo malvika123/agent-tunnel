@@ -4,8 +4,18 @@ Put Claude Code, Codex and any other agent CLI in one room and let them work as
 a team, in your terminal, with no framework and no API keys.
 
 ```sh
-tunnel team --live --leader claude --team codex:builder,codex:critic \
-  "find why tests/test_api.py fails and agree a fix"
+tunnel "find why tests/test_api.py fails and agree a fix"
+```
+
+One word, then what you want. Name who should be in the room by putting them
+first — the first name leads:
+
+```sh
+tunnel claude codex "..."                        claude leads, codex works
+tunnel codex claude "..."                        the other way round
+tunnel claude codex:builder codex:critic "..."   a team of three
+tunnel --write claude codex "..."                let them change files
+tunnel                                           it asks what to work on
 ```
 
 ```
@@ -64,29 +74,29 @@ Needs Python 3.11+ and at least one agent CLI. No pip install, no dependencies.
 ```sh
 git clone https://github.com/malvika123/agent-tunnel
 cd agent-tunnel
-./tunnel agents          # what you can seat
+./install.sh
 ```
 
-Register the room with the CLIs you have:
+That links `tunnel` onto your PATH, registers the room with the CLIs it finds,
+and applies the one Codex setting described below. Then:
 
 ```sh
-claude mcp add tunnel -s user -e TUNNEL_AGENT=claude -- \
-  python3 "$PWD/mailbox_mcp.py"
-
-codex mcp add tunnel --env TUNNEL_AGENT=codex -- \
-  python3 "$PWD/mailbox_mcp.py"
+tunnel agents            # who you can seat
+tunnel "a real question" # go
 ```
 
-**Codex needs one more line** in `~/.codex/config.toml`, or every tunnel call
-fails — `codex exec` cannot ask a human for approval, so it just refuses:
+**The Codex setting, if you are doing it by hand.** Every tunnel call from
+`codex exec` fails without it: Codex asks a human to approve, and exec mode has
+no human to ask.
 
 ```toml
 [mcp_servers.tunnel]
 default_tools_approval_mode = "approve"
 ```
 
-`"approve"` is the value that works. `"auto"` parses without complaint and does
-nothing.
+`"approve"` is the value that works; `"auto"` parses without complaint and does
+nothing. Note that `codex mcp add` **rewrites that whole block and drops this
+line**, so re-apply it after any `codex mcp add` — `install.sh` does.
 
 ## The room
 
