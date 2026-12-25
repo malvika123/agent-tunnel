@@ -15,6 +15,7 @@ Nothing but JSON-RPC may go to stdout. Diagnostics go to stderr.
 """
 
 import json
+import contextlib
 import os
 import sqlite3
 import sys
@@ -63,16 +64,18 @@ def connect(attempts=5):
             conn.execute("PRAGMA busy_timeout=20000")
             conn.row_factory = sqlite3.Row
             return conn
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
             if attempt == attempts - 1:
-                raise
+                raise sqlite3.OperationalError(
+                    f"{exc} (path={DB!r}, attempts={attempts})"
+                ) from exc
             time.sleep(delay)
             delay *= 2
     raise AssertionError("unreachable")
 
 
 def init_db():
-    with connect() as conn:
+    with contextlib.closing(connect()) as conn:
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS messages (
@@ -119,7 +122,7 @@ def init_db():
 
 
 def touch_presence():
-    with connect() as conn:
+    with contextlib.closing(connect()) as conn:
         conn.execute(
             "INSERT INTO presence(room, agent, last_seen) VALUES(?,?,?) "
             "ON CONFLICT(room, agent) DO UPDATE SET last_seen=excluded.last_seen",
@@ -135,7 +138,7 @@ def cursor_for(conn, agent):
 
 
 def put_message(recipient, body):
-    with connect() as conn:
+    with contextlib.closing(connect()) as conn:
         cur = conn.execute(
             "INSERT INTO messages(room, sender, recipient, body, ts) VALUES(?,?,?,?,?)",
             (ROOM, AGENT, recipient, body, time.time()),
@@ -145,7 +148,7 @@ def put_message(recipient, body):
 
 def take_messages(advance=True):
     """Messages addressed to me (or to everyone) that I have not read yet."""
-    with connect() as conn:
+    with contextlib.closing(connect()) as conn:
         last = cursor_for(conn, AGENT)
         rows = conn.execute(
             "SELECT id, sender, recipient, body, ts FROM messages "
@@ -164,7 +167,7 @@ def take_messages(advance=True):
 
 def unread_count(agent):
     """How many messages are waiting for this agent. Used by the scheduler."""
-    with connect() as conn:
+    with contextlib.closing(connect()) as conn:
         last = cursor_for(conn, agent)
         row = conn.execute(
             "SELECT COUNT(*) AS n FROM messages WHERE room=? AND id>? "
@@ -175,7 +178,7 @@ def unread_count(agent):
 
 
 def put_question(text):
-    with connect() as conn:
+    with contextlib.closing(connect()) as conn:
         cur = conn.execute(
             "INSERT INTO questions(room, asker, text, asked_at) VALUES(?,?,?,?)",
             (ROOM, AGENT, text, time.time()),
@@ -184,7 +187,7 @@ def put_question(text):
 
 
 def read_answer(qid):
-    with connect() as conn:
+    with contextlib.closing(connect()) as conn:
         row = conn.execute(
             "SELECT answer FROM questions WHERE id=?", (qid,)
         ).fetchone()
@@ -193,7 +196,7 @@ def read_answer(qid):
 
 def pending_question():
     """The oldest unanswered question, for the runner to put to the user."""
-    with connect() as conn:
+    with contextlib.closing(connect()) as conn:
         row = conn.execute(
             "SELECT id, asker, text FROM questions "
             "WHERE room=? AND answer IS NULL ORDER BY id LIMIT 1",
@@ -203,7 +206,7 @@ def pending_question():
 
 
 def answer_question(qid, answer):
-    with connect() as conn:
+    with contextlib.closing(connect()) as conn:
         conn.execute(
             "UPDATE questions SET answer=?, answered_at=? WHERE id=?",
             (answer, time.time(), qid),
@@ -213,7 +216,7 @@ def answer_question(qid, answer):
 def post_as(sender, recipient, body):
     """Send as an explicit sender. The live runner is threaded, so it must
     never mutate the AGENT global to change who is speaking."""
-    with connect() as conn:
+    with contextlib.closing(connect()) as conn:
         cur = conn.execute(
             "INSERT INTO messages(room, sender, recipient, body, ts) VALUES(?,?,?,?,?)",
             (ROOM, sender, recipient, body, time.time()),
@@ -228,7 +231,7 @@ def post_as(sender, recipient, body):
 
 def take_for(agent):
     """take_messages, but for a named agent rather than whoever AGENT is."""
-    with connect() as conn:
+    with contextlib.closing(connect()) as conn:
         last = cursor_for(conn, agent)
         rows = conn.execute(
             "SELECT id, sender, recipient, body, ts FROM messages "
@@ -246,7 +249,7 @@ def take_for(agent):
 
 
 def set_level(agent, level, reason, set_by):
-    with connect() as conn:
+    with contextlib.closing(connect()) as conn:
         conn.execute(
             "INSERT INTO tuning(room, agent, level, reason, set_by, ts) "
             "VALUES(?,?,?,?,?,?) ON CONFLICT(room, agent) DO UPDATE SET "
@@ -258,7 +261,7 @@ def set_level(agent, level, reason, set_by):
 
 def get_level(agent):
     """The effort this member should run at next, or None for the default."""
-    with connect() as conn:
+    with contextlib.closing(connect()) as conn:
         row = conn.execute(
             "SELECT level, reason, set_by FROM tuning WHERE room=? AND agent=?",
             (ROOM, agent),
@@ -267,7 +270,7 @@ def get_level(agent):
 
 
 def roster():
-    with connect() as conn:
+    with contextlib.closing(connect()) as conn:
         rows = conn.execute(
             "SELECT agent, last_seen FROM presence WHERE room=? ORDER BY agent",
             (ROOM,),
@@ -276,7 +279,7 @@ def roster():
 
 
 def transcript(limit):
-    with connect() as conn:
+    with contextlib.closing(connect()) as conn:
         rows = conn.execute(
             "SELECT id, sender, recipient, body, ts FROM messages "
             "WHERE room=? ORDER BY id DESC LIMIT ?",

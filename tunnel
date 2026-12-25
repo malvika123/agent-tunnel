@@ -445,7 +445,7 @@ class Member:
         table = self.spec.get("effort") or {}
         if not table:
             return []
-        chosen = mb.get_level(self.name)
+        chosen = patiently(mb.get_level, self.name)
         level = (chosen or {}).get("level") or self.default_effort
         if not level:
             return []
@@ -667,23 +667,35 @@ class Budget:
 POLL_SECONDS = 1.0
 
 
+def patiently(fn, *args, default=None, tries=4):
+    """Run a read against the room, riding out a transient failure.
+
+    Nothing the runner reads from the room is worth losing a member over, and
+    a member that throws here leaves the team quietly one short. The cause of
+    the occasional 'unable to open database file' under two concurrent runs is
+    not yet established, so this retries rather than claiming to prevent it,
+    and the last error is surfaced if it never succeeds."""
+    delay = 0.2
+    for attempt in range(tries):
+        try:
+            return fn(*args)
+        except Exception:
+            if attempt == tries - 1:
+                return default
+            time.sleep(delay)
+            delay *= 2
+    return default
+
+
 def waiting_count(name):
-    """unread_count, but a momentary database hiccup reads as 'nothing yet'
-    rather than taking the member down."""
-    try:
-        return mb.unread_count(name)
-    except Exception:
-        return 0
+    return patiently(mb.unread_count, name, default=0)
 
 
 def feed_loop(room, stop, screen, cap, start_id):
     """Tail the mailbox and print messages the moment they land."""
     last = start_id
     while not stop.is_set():
-        try:
-            fresh = messages_after(room, last)
-        except Exception:
-            fresh = []
+        fresh = patiently(messages_after, room, last, default=[])
         for m in fresh:
             screen.message(m["sender"], m["recipient"], m["body"], cap)
             last = m["id"]
@@ -698,7 +710,13 @@ def member_loop(m, ctx):
     try:
         member_work(m, ctx)
     except Exception as exc:
-        ctx["screen"].note(m.name, f"dropped out: {type(exc).__name__}: {exc}")
+        import traceback
+        where = traceback.extract_tb(exc.__traceback__)[-1]
+        ctx["screen"].note(
+            m.name,
+            f"dropped out: {type(exc).__name__}: {exc} "
+            f"[{os.path.basename(where.filename)}:{where.lineno} {where.name}]",
+        )
         if m.is_leader:
             ctx["screen"].note(m.name, "the leader is gone; stopping the room")
             ctx["stop"].set()

@@ -37,18 +37,46 @@ critic -> all
 
 ## Why this and not CrewAI / AutoGen / LangGraph
 
-Those orchestrate **model calls**: one process, your API key, prompts fanned
-out to an endpoint.
+**It uses the subscriptions you have already bought.**
 
-This orchestrates **whole agents**. Each member is a real CLI with its own
-sandbox, its own credentials, its own tools and its own memory, running as its
-own process. Codex and Claude Code meet as strangers who share nothing but a
-mailbox — which means they can genuinely divide work, and no agent can see or
-touch another's context. You pay through the subscriptions you already have,
-not per token through an API.
+Most people paying for more than one AI are paying for silos. Your Claude plan
+runs in Claude Code. Your ChatGPT plan runs in Codex. Each has its own sandbox,
+its own memory, its own view of your repository, and no idea the other exists.
+You bought two capable agents and got two separate windows.
 
-If you want a graph of LLM calls, use one of those. If you want two or more
-coding agents in a room arguing about your actual repository, use this.
+The multi-agent frameworks do not fix that, because they do not orchestrate
+agents — they orchestrate **model calls**: one process, your API key, prompts
+fanned out to an endpoint. That is a different product and a different bill.
+An afternoon of agentic coding billed per token through an API is not what a
+flat-rate subscription costs.
+
+This orchestrates **whole agents**. Each member is the real CLI, as its own
+process, with its own sandbox, credentials, tools and memory. Codex and Claude
+Code meet as strangers sharing nothing but a mailbox, which is exactly why they
+can divide work: neither can see or quietly fix the other's context, so what
+one knows it had to be told.
+
+**One subscription is enough.** A seat is a session, not a vendor, so the same
+CLI can take several seats under different names and they meet as strangers
+too:
+
+```sh
+tunnel claude claude:critic "..."                  one plan, two members
+tunnel claude claude:builder claude:critic "..."   one plan, three
+```
+
+That is a real review loop, not a model talking to itself: separate sessions,
+separate context, one of them tasked with finding the hole in the other's work.
+In testing, a `critic` seat caught its own leader's answer being too narrow.
+
+If you want a graph of LLM calls, use one of those frameworks. If you want the
+agents you are already paying for to argue about your actual repository, use
+this.
+
+**The honest cost.** You are not billed per token, but you are spending usage
+limits — several seats working at once eat a subscription's allowance far
+faster than one session does. `--max-turns` and `--minutes` are the brakes, and
+`set_effort` exists so mechanical work does not run on an expensive setting.
 
 ## How it works
 
