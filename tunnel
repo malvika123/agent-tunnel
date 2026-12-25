@@ -28,7 +28,9 @@ import time
 import tomllib
 import uuid
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+# realpath, not abspath: `tunnel` is normally reached through a symlink
+# on PATH, and its files sit next to the real script, not the link.
+HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 
 import mailbox_mcp as mb  # noqa: E402
@@ -730,6 +732,7 @@ def run_live(a, leader, team, ctx_brief, roster_text, task):
         "final": final,
     }
 
+    member_threads = []
     threads = [
         threading.Thread(target=feed_loop,
                          args=(a.room, stop, screen,
@@ -741,8 +744,9 @@ def run_live(a, leader, team, ctx_brief, roster_text, task):
             target=question_watcher, args=(stop, a.room, screen.say),
             daemon=True))
     for m in everyone:
-        threads.append(threading.Thread(target=member_loop, args=(m, ctx),
-                                        daemon=True))
+        th = threading.Thread(target=member_loop, args=(m, ctx), daemon=True)
+        member_threads.append(th)
+        threads.append(th)
     for t in threads:
         t.start()
 
@@ -754,6 +758,13 @@ def run_live(a, leader, team, ctx_brief, roster_text, task):
     except KeyboardInterrupt:
         reason = "stopped by you"
         stop.set()
+
+    # Wait for the members to actually stop before anything else uses them.
+    # The leader's wrap-up turn resumes its session, and a session cannot be
+    # resumed while its own thread still has a turn in flight: doing so failed
+    # with "Session ID is already in use" and lost the write-up.
+    for t in member_threads:
+        t.join(timeout=max(30, leader.timeout))
 
     # Let the feed drain so nothing said at the end is lost.
     time.sleep(1.0)
@@ -975,9 +986,55 @@ def cmd_agents(a):
           "--team codex:builder,codex:critic")
 
 
-def main():
+COMMANDS = ("send", "read", "log", "who", "reset", "agents", "team")
+
+
+def simple_form(argv):
+    """`tunnel "do the thing"` should work like `claude` does: one word, then
+    what you want. Anything that is not a known command is a task."""
+    if not argv:
+        print("What should the team work on?  (ctrl-c to stop)")
+        try:
+            task = input("> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            sys.exit(0)
+        if not task:
+            sys.exit("nothing to do")
+        return ["team", "--fresh", task]
+
+    if argv[0] in COMMANDS or argv[0] in ("-h", "--help"):
+        return argv
+
+    # --room and --as belong to the top-level parser, so they have to sit
+    # before the command however the person typed them.
+    globals_, rest = [], []
+    i = 0
+    while i < len(argv):
+        if argv[i] in ("--room", "--as") and i + 1 < len(argv):
+            globals_ += [argv[i], argv[i + 1]]
+            i += 2
+        else:
+            rest.append(argv[i])
+            i += 1
+    if not rest:
+        sys.exit("give me a task, or run `tunnel` on its own")
+    return globals_ + ["team", "--fresh"] + rest
+
+
+def main(argv=None):
+    argv = simple_form(sys.argv[1:] if argv is None else argv)
     p = argparse.ArgumentParser(
-        prog="tunnel", description="a shared room for agent LLMs"
+        prog="tunnel",
+        description="a shared room for agent LLMs",
+        epilog=(
+            'The short way, which is usually all you need:\n'
+            '  tunnel "find why the tests fail"   a team gets to work\n'
+            '  tunnel                             it asks what to work on\n'
+            '  tunnel --write "fix it"            let them change files\n'
+            '  tunnel log                         what they said\n'
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("--room", default=os.environ.get("TUNNEL_ROOM") or "main")
     p.add_argument("--as", dest="sender", default="you",
@@ -1014,9 +1071,11 @@ def main():
     s.add_argument("task", nargs="*")
     s.add_argument("--leader", default="claude", metavar="KIND[:NAME]")
     s.add_argument("--team", default="codex", metavar="KIND[:NAME],...")
+    s.add_argument("--turns", action="store_true",
+                   help="strict turns: one member at a time. Cheaper and "
+                        "easier to follow than the default live room.")
     s.add_argument("--live", action="store_true",
-                   help="everyone works at once and you watch the room, "
-                        "instead of strict turns")
+                   help=argparse.SUPPRESS)  # the default; kept so it still works
     s.add_argument("--idle", type=int, default=25, metavar="SECONDS",
                    help="live: how long the room may go quiet before the "
                         "leader is woken to move it along")
@@ -1028,6 +1087,8 @@ def main():
     s.add_argument("--minutes", type=int, default=30)
     s.add_argument("--sandbox", choices=["read", "write"], default="read",
                    help="read: members may not change files. write: they may.")
+    s.add_argument("--write", action="store_true",
+                   help="short for --sandbox write: let members change files")
     s.add_argument("--turn-timeout", type=int, default=600, metavar="SECONDS")
     s.add_argument("--no-human", action="store_true",
                    help="nobody is watching: the leader decides for itself")
@@ -1036,7 +1097,11 @@ def main():
     s.add_argument("--fresh", action="store_true", help="clear the room first")
     s.set_defaults(fn=cmd_team)
 
-    a = p.parse_args()
+    a = p.parse_args(argv)
+    if getattr(a, "write", False):
+        a.sandbox = "write"
+    if hasattr(a, "turns"):
+        a.live = not a.turns
     a.fn(a)
 
 
