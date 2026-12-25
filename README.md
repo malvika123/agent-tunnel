@@ -87,6 +87,10 @@ Either way it lands in `~/.agent-tunnel` (or stays in your clone), links
 `tunnel` into `~/.local/bin`, and registers the room with whichever agent CLIs
 it finds. Set `TUNNEL_HOME` or `TUNNEL_BIN` to put it somewhere else.
 
+Installing from a second location repoints your CLIs at that copy, so they all
+join the new room and the old one goes quiet. The installer says so when it
+happens, rather than letting you wonder why nobody is talking.
+
 That links `tunnel` onto your PATH, registers the room with the CLIs it finds,
 and applies the one Codex setting described below. Then:
 

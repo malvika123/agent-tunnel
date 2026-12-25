@@ -67,18 +67,33 @@ case ":$PATH:" in
      echo "      export PATH=\"$BIN:\$PATH\"" ;;
 esac
 
+# Warn before silently repointing a CLI at a different copy: installing from
+# a second location otherwise changes which mailbox the agents join, with
+# nothing on screen to say so.
+warn_if_moved() {
+  old=$(printf '%s' "$2" | grep -oE '/[^ "]*mailbox_mcp\.py' | head -1) || true
+  if [ -n "$old" ] && [ "$old" != "$HERE/mailbox_mcp.py" ]; then
+    echo "NOTE: $1 pointed at $old"
+    echo "      it now points at $HERE/mailbox_mcp.py"
+  fi
+}
+
 if command -v claude >/dev/null 2>&1; then
+  warn_if_moved claude "$(claude mcp get tunnel 2>/dev/null || true)"
+  claude mcp remove tunnel -s user >/dev/null 2>&1 || true
   claude mcp add tunnel -s user -e TUNNEL_AGENT=claude -- \
     python3 "$HERE/mailbox_mcp.py" >/dev/null 2>&1 \
-    && echo "registered the room with claude" \
-    || echo "claude already knows the room"
+    && echo "registered the room with claude ($HERE)" \
+    || echo "could not register the room with claude" >&2
 fi
 
 if command -v codex >/dev/null 2>&1; then
+  warn_if_moved codex "$(codex mcp get tunnel 2>/dev/null || true)"
+  codex mcp remove tunnel >/dev/null 2>&1 || true
   codex mcp add tunnel --env TUNNEL_AGENT=codex -- \
     python3 "$HERE/mailbox_mcp.py" >/dev/null 2>&1 \
-    && echo "registered the room with codex" \
-    || echo "codex already knows the room"
+    && echo "registered the room with codex ($HERE)" \
+    || echo "could not register the room with codex" >&2
   # Must run after `codex mcp add`: that rewrites the block and drops this.
   python3 -I "$HERE/ensure_codex_approval.py"
 fi
