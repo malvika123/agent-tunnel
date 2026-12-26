@@ -26,6 +26,7 @@ import sys
 import textwrap
 import threading
 import time
+import traceback
 import tomllib
 import uuid
 
@@ -103,7 +104,7 @@ def cmd_who(a):
 
 def cmd_reset(a):
     as_agent(a.sender, a.room)
-    with mb.connect() as conn:
+    with mb.room() as conn:
         for table in ("messages", "cursors", "presence"):
             conn.execute(f"DELETE FROM {table} WHERE room=?", (a.room,))
     print(f"room '{a.room}' cleared")
@@ -292,7 +293,7 @@ LIVE_NUDGE = """Someone has sent you something. Call check_messages, deal with
 it, send what you owe anyone, and stop. You will be woken again the moment
 there is more."""
 def max_message_id(room):
-    with mb.connect() as conn:
+    with mb.room() as conn:
         row = conn.execute(
             "SELECT COALESCE(MAX(id),0) AS m FROM messages WHERE room=?", (room,)
         ).fetchone()
@@ -300,7 +301,7 @@ def max_message_id(room):
 
 
 def messages_after(room, last_id):
-    with mb.connect() as conn:
+    with mb.room() as conn:
         rows = conn.execute(
             "SELECT id, sender, recipient, body FROM messages "
             "WHERE room=? AND id>? ORDER BY id",
@@ -798,14 +799,43 @@ def waiting_count(name):
     return patiently(mb.unread_count, name, default=0)
 
 
+FD_WARN = 500
+
+
+def count_fds():
+    try:
+        return len(os.listdir("/dev/fd"))
+    except Exception:
+        return -1
+
+
 def feed_loop(room, stop, screen, cap, start_id):
-    """Tail the mailbox and print messages the moment they land."""
+    """Tail the mailbox and print messages the moment they land.
+
+    Also keeps an eye on this process's open files. A leak here killed two
+    live runs with EMFILE while starting an agent, and twice it was the same
+    mistake: sqlite3's `with conn:` ends the transaction but does not close
+    the connection, so a per-second poll quietly piled up descriptors. Saying
+    so early beats dying at the ceiling with no descriptors left to report
+    with."""
     last = start_id
+    ticks = 0
+    warned = False
     while not stop.is_set():
         fresh = patiently(messages_after, room, last, default=[])
         for m in fresh:
             screen.message(m["sender"], m["recipient"], m["body"], cap)
             last = m["id"]
+        ticks += 1
+        if ticks % 30 == 0 and not warned:
+            open_now = count_fds()
+            if open_now > FD_WARN:
+                warned = True
+                screen.note(
+                    "tunnel",
+                    f"{open_now} open files and climbing - something is "
+                    f"leaking descriptors; the run may fail at about 10,000",
+                )
         stop.wait(POLL_SECONDS)
 
 
@@ -838,7 +868,6 @@ def member_loop(m, ctx):
     try:
         member_work(m, ctx)
     except Exception as exc:
-        import traceback
         where = traceback.extract_tb(exc.__traceback__)[-1]
         ctx["screen"].note(
             m.name,
@@ -1103,7 +1132,7 @@ def cmd_team(a):
     everyone = [leader] + team
 
     if a.fresh:
-        with mb.connect() as conn:
+        with mb.room() as conn:
             for t in ("messages", "cursors", "presence"):
                 conn.execute(f"DELETE FROM {t} WHERE room=?", (a.room,))
             conn.execute("DELETE FROM questions WHERE room=?", (a.room,))
