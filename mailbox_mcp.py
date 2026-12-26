@@ -125,6 +125,13 @@ def init_db():
                 last_seen REAL NOT NULL,
                 PRIMARY KEY (room, agent)
             );
+            CREATE TABLE IF NOT EXISTS activity (
+                room    TEXT NOT NULL,
+                agent   TEXT NOT NULL,
+                working INTEGER NOT NULL DEFAULT 0,
+                since   REAL NOT NULL,
+                PRIMARY KEY (room, agent)
+            );
             CREATE TABLE IF NOT EXISTS tuning (
                 room   TEXT NOT NULL,
                 agent  TEXT NOT NULL,
@@ -237,6 +244,30 @@ def answer_question(qid, answer):
             "UPDATE questions SET answer=?, answered_at=? WHERE id=?",
             (answer, time.time(), qid),
         )
+
+
+def set_working(agent, flag):
+    """Record that an agent is in the middle of a turn, so the room can say
+    so. A teammate cannot answer while it is working, and without this the
+    only visible difference between thinking and ignoring you is silence."""
+    with room() as conn:
+        conn.execute(
+            "insert into activity(room, agent, working, since) "
+            "values(?,?,?,?) on conflict(room, agent) do update set "
+            "working=excluded.working, since=excluded.since",
+            (ROOM, agent, 1 if flag else 0, time.time()),
+        )
+
+
+def who_is_working():
+    with room() as conn:
+        return {
+            r["agent"]: r["since"]
+            for r in conn.execute(
+                "select agent, since from activity "
+                "where room=? and working=1", (ROOM,)
+            )
+        }
 
 
 def post_as(sender, recipient, body):
@@ -598,6 +629,12 @@ def call_tool(name, args):
 
     if name == "who_is_here":
         people = roster()
+        busy = who_is_working()
+        # Somebody working on their very first turn has not spoken yet, and
+        # is exactly who a leader needs to know about before chasing them.
+        known = {p["agent"] for p in people}
+        people = people + [{"agent": a, "last_seen": t}
+                           for a, t in sorted(busy.items()) if a not in known]
         if not people:
             return f"Room '{ROOM}' is empty: no agent has spoken yet."
         now = time.time()
@@ -605,7 +642,13 @@ def call_tool(name, args):
         for p in people:
             ago = int(now - p["last_seen"])
             mark = "  <- you" if p["agent"] == AGENT else ""
-            lines.append(f"- {p['agent']}: active {ago}s ago{mark}")
+            if p["agent"] in busy and p["agent"] != AGENT:
+                mins = (now - busy[p["agent"]]) / 60.0
+                state = (f"working right now, {mins:.0f} min into this turn "
+                         f"- it cannot read or reply until it finishes")
+            else:
+                state = f"active {ago}s ago"
+            lines.append(f"- {p['agent']}: {state}{mark}")
         return f"Agents in room '{ROOM}':\n" + "\n".join(lines)
 
     if name == "read_transcript":

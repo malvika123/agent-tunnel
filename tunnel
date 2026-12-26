@@ -413,6 +413,7 @@ class Member:
             None if spec.get("session_from") else str(uuid.uuid4())
         )
         self.started = False
+        self.busy_since = None      # set while this member is mid-turn
         self.turns = 0
 
     # -- environment the tunnel reads its identity from -------------------
@@ -712,7 +713,8 @@ class Composer:
     not wherever the cursor happened to be.
     """
 
-    PROMPT = "you \u25b8 "
+    PROMPT = "you \u203a "
+    ROWS = 3                      # a border above, the line, a border below
 
     def __init__(self, enabled, placeholder=""):
         self.enabled = enabled
@@ -731,8 +733,8 @@ class Composer:
 
     def _reserve(self):
         self.rows, self.cols = self._measure()
-        sys.stdout.write(f"\033[1;{self.rows - 1}r")
-        sys.stdout.write(f"\033[{self.rows - 1};1H")
+        sys.stdout.write(f"\033[1;{self.rows - self.ROWS}r")
+        sys.stdout.write(f"\033[{self.rows - self.ROWS};1H")
         sys.stdout.flush()
 
     def start(self):
@@ -761,27 +763,32 @@ class Composer:
         self.enabled = False
         with self.lock:
             sys.stdout.write("\033[r")
-            sys.stdout.write(f"\033[{self.rows};1H\033[2K")
+            for offset in (2, 1, 0):
+                sys.stdout.write(f"\033[{self.rows - offset};1H\033[2K")
+            sys.stdout.write(f"\033[{self.rows - 2};1H")
             sys.stdout.flush()
 
     def redraw(self):
         if not self.enabled:
             return
         with self.lock:
+            width = max(20, min(self.cols - 1, 160))
+            inner = width - 2
             text = self.buf or self.placeholder
             faint = "" if self.buf else "\033[2m"
-            room = max(0, self.cols - len(self.PROMPT) - 2)
-            text = text[-room:]
+            room = inner - len(self.PROMPT) - 2
+            text = text[-room:] if room > 0 else ""
             pad = " " * max(0, room - len(text))
+            edge = "\033[2m" if USE_COLOUR else ""
+            off = "\033[0m" if USE_COLOUR else ""
+            top = f"{edge}\u256d{'\u2500' * inner}\u256e{off}"
+            bottom = f"{edge}\u2570{'\u2500' * inner}\u256f{off}"
+            middle = (f"{edge}\u2502{off} {self.PROMPT}{faint}{text}{off}"
+                      f"{pad} {edge}\u2502{off}")
             sys.stdout.write("\0337")
-            sys.stdout.write(f"\033[{self.rows};1H\033[2K")
-            if USE_COLOUR:
-                sys.stdout.write(
-                    f"\033[48;5;238m\033[38;5;252m {self.PROMPT}"
-                    f"{faint}{text}\033[0m\033[48;5;238m{pad}\033[0m"
-                )
-            else:
-                sys.stdout.write(f" {self.PROMPT}{text}")
+            for offset, line in ((2, top), (1, middle), (0, bottom)):
+                sys.stdout.write(f"\033[{self.rows - offset};1H\033[2K")
+                sys.stdout.write(line)
             sys.stdout.write("\0338")
             sys.stdout.flush()
 
@@ -978,6 +985,41 @@ def describe_fds():
             return "could not count open files"
 
 
+def busy_others(ctx, me):
+    """Teammates who are in the middle of a turn right now."""
+    return [o for o in ctx.get("everyone", [])
+            if o is not me and o.busy_since]
+
+
+def busy_note(ctx, me):
+    """Tell a member who cannot answer yet, and for how long.
+
+    A turn is not the same length for everybody: a Claude turn can be under a
+    minute where a Codex turn runs for five or more. Without being told, a
+    leader reads silence as "not listening" and sends the brief again, three
+    or four times, spending the team's turns on messages the worker will not
+    see until it finishes the one it has.
+    """
+    others = busy_others(ctx, me)
+    if not others:
+        return ""
+    lines = []
+    for o in others:
+        minutes = (time.time() - (o.busy_since or time.time())) / 60.0
+        waiting = patiently(mb.unread_count, o.name, default=0)
+        held = (f", and has {waiting} message(s) from you it has not opened"
+                if waiting else "")
+        lines.append(f"- {o.name} has been working for "
+                     f"{minutes:.0f} min on what you last sent it{held}.")
+    return (
+        "\n\nWHO IS BUSY RIGHT NOW:\n" + "\n".join(lines) +
+        "\nThey cannot reply mid-turn. Do not resend, chase or ping them: "
+        "they will answer when the turn ends, and anything you send now only "
+        "queues up behind what they are already doing. Use this turn for work "
+        "only you can do, or end your turn to let them finish.\n"
+    )
+
+
 def member_loop(m, ctx):
     """One member's whole working life, with nothing allowed to escape: a
     thread that dies on an exception takes that member out of the room
@@ -1013,7 +1055,12 @@ def member_work(m, ctx):
             # since it is the only one who can restart a stalled team.
             quiet = 0.0
             while not stop.is_set() and waiting_count(m.name) == 0:
-                if m.is_leader and quiet >= idle_after:
+                # A teammate mid-turn cannot answer yet. Waking the leader to
+                # find silence makes it resend, which costs a turn, buries the
+                # worker in mail it will not read until its next turn, and
+                # teaches it nothing. Wait for the worker instead.
+                if m.is_leader and quiet >= idle_after and not busy_others(
+                        ctx, m):
                     break
                 stop.wait(POLL_SECONDS)
                 quiet += POLL_SECONDS
@@ -1024,6 +1071,7 @@ def member_work(m, ctx):
                 else ctx["nudge"] if waiting_count(m.name) > 0
                 else ctx["idle"]
             )
+            prompt += busy_note(ctx, m)
         else:
             prompt = ctx["brief"](m)
 
@@ -1032,6 +1080,8 @@ def member_work(m, ctx):
             stop.set()
             break
 
+        m.busy_since = time.time()
+        patiently(mb.set_working, m.name, True)
         try:
             out, err, code = m.turn(prompt)
         except OSError as exc:
@@ -1045,6 +1095,9 @@ def member_work(m, ctx):
                 raise
             stop.wait(5.0 * failures)
             continue
+        finally:
+            m.busy_since = None
+            patiently(mb.set_working, m.name, False)
         if stop.is_set():
             break
         if code != 0:
@@ -1117,6 +1170,7 @@ def run_live(a, leader, team, ctx_brief, roster_text, task):
         "idle": LEADER_IDLE.format(done=DONE),
         "idle_after": a.idle,
         "final": final,
+        "everyone": everyone,
     }
 
     member_threads = []

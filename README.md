@@ -219,7 +219,7 @@ Put a cheaper model on the low rung and cost drops as well as reasoning.
 
 ## Chiming in
 
-There is a line to type on, pinned to the bottom of the window. The
+There is a box to type in, pinned to the bottom of the window. The
 conversation scrolls above it; what you are writing stays put. Press Enter and
 it goes to the leader as a message from `you`; `@critic some text` reaches
 someone else instead. Members are told that a message from `you` comes from the person the
@@ -230,6 +230,18 @@ nothing to choose between.
 
 With no terminal attached the run says so and the leader decides for itself,
 rather than waiting out a timeout for an answer nobody can type.
+
+## Turns are not the same length
+
+A Claude turn can take under a minute where a Codex turn runs for five. A
+leader that is not told this reads silence as not listening, and sends the
+same brief three or four times while the worker is still on the first one —
+spending the team's turns on messages that only queue up behind the work.
+
+So a member records that it is mid-turn, `who_is_here` reports who is working
+and for how long, and the leader is told directly, in the turn where it would
+otherwise chase someone. It also will not wake on a quiet room while a
+teammate is still working: there is nothing it could usefully say.
 
 ## When the leader needs you
 
