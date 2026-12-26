@@ -1105,11 +1105,8 @@ def run_live(a, leader, team, ctx_brief, roster_text, task):
                    f"{a.minutes} min" +
                    (" · no human watching" if a.no_human else "")))
     screen.say(dim(f"  task: {task}"))
-    if a.no_human:
-        screen.say(dim("  ctrl-c to stop\n"))
-    else:
-        screen.say(dim(f"  type to chime in (goes to {leader.name}), "
-                       f"@name to reach someone else, ctrl-c to stop\n"))
+    # With a line to type on there is no need to say so twice.
+    screen.say(dim("  ctrl-c to stop\n") if a.no_human else "")
 
     ctx = {
         "stop": stop,
