@@ -17,6 +17,8 @@ the same SQLite file, for agents that have a shell but no MCP, and for you.
 """
 
 import argparse
+import atexit
+import contextlib
 import json
 import os
 import shutil
@@ -24,9 +26,13 @@ import re
 import subprocess
 import sys
 import textwrap
+import select
+import signal
+import termios
 import threading
 import time
 import traceback
+import tty
 import tomllib
 import uuid
 
@@ -600,54 +606,37 @@ def question_watcher(stop, room, echo):
         stop.wait(0.5)
 
 
-def typing_loop(stop, screen, leader_name, names):
-    """Your line into the room.
+def deliver(line, screen, leader_name, names):
+    """What you typed, sent where it belongs.
 
-    Anything you type goes to the team as a message from '%s', whether or not
-    anybody asked you. If a question is open your line answers that instead,
-    so there is one place to type and no guessing which.
-    """ % HUMAN
-    while not stop.is_set():
-        try:
-            line = sys.stdin.readline()
-        except Exception:
-            return
-        if line == "":                      # stdin closed: nobody is typing
-            return
-        line = line.strip()
+    A question that is open takes what you type, so there is one place to type
+    and nothing to choose between. Otherwise it goes to the leader, or to
+    whoever you named with @.
+    """
+    question = patiently(mb.pending_question)
+    if question:
         if not line:
-            q = patiently(mb.pending_question)
-            if q:
-                mb.answer_question(
-                    q["id"],
-                    "No answer given. Use your own judgement, and say in your "
-                    "final answer that you decided this one yourself.",
-                )
-                screen.note(HUMAN, "left it to the leader's judgement")
-            continue
+            line = ("No answer given. Use your own judgement, and say in your "
+                    "final answer that you decided this one yourself.")
+            screen.note(HUMAN, "left it to the leader's judgement")
+        else:
+            screen.note(HUMAN, f"answered {question['asker']}")
+        mb.answer_question(question["id"], line)
+        return
+    if not line:
+        return
 
-        q = patiently(mb.pending_question)
-        if q:
-            mb.answer_question(q["id"], line)
-            screen.note(HUMAN, f"answered {q['asker']}")
-            continue
-
-        to = leader_name
-        if line.startswith("@"):
-            target, _, rest = line[1:].partition(" ")
-            if target in names and rest.strip():
-                to, line = target, rest.strip()
-            elif target in names:
-                screen.note(HUMAN, f"nothing to say to {target}")
-                continue
-            else:
-                screen.note(
-                    HUMAN,
-                    f"no '{target}' in this room — try one of: "
-                    f"{', '.join(names)}",
-                )
-                continue
-        patiently(mb.post_as, HUMAN, to, line)
+    to = leader_name
+    if line.startswith("@"):
+        target, _, rest = line[1:].partition(" ")
+        if target not in names:
+            screen.note(HUMAN, f"no '{target}' here - try: {', '.join(names)}")
+            return
+        if not rest.strip():
+            screen.note(HUMAN, f"nothing to say to {target}")
+            return
+        to, line = target, rest.strip()
+    patiently(mb.post_as, HUMAN, to, line)
 
 
 # --------------------------------------------------------------------------
@@ -712,18 +701,151 @@ def wrapped(text, indent=""):
     return out
 
 
+class Composer:
+    """A line you can type on, pinned to the bottom of the window.
+
+    Without this there was nowhere that looked like a place to type, and
+    anything typed was smeared across whatever the agents printed next. The
+    terminal is told to scroll only the rows above (DECSTBM), leaving the last
+    row ours to own: output scrolls past above it, the line you are writing
+    stays put. Keys are read raw so the character appears where we put it,
+    not wherever the cursor happened to be.
+    """
+
+    PROMPT = "you \u25b8 "
+
+    def __init__(self, enabled, placeholder=""):
+        self.enabled = enabled
+        self.buf = ""
+        self.placeholder = placeholder
+        self.lock = threading.RLock()
+        self.rows, self.cols = 24, 88
+        self._raw = b""
+
+    def _measure(self):
+        try:
+            size = shutil.get_terminal_size(fallback=(88, 24))
+            return size.lines, size.columns
+        except Exception:
+            return 24, 88
+
+    def _reserve(self):
+        self.rows, self.cols = self._measure()
+        sys.stdout.write(f"\033[1;{self.rows - 1}r")
+        sys.stdout.write(f"\033[{self.rows - 1};1H")
+        sys.stdout.flush()
+
+    def start(self):
+        if not self.enabled:
+            return
+        with self.lock:
+            self._reserve()
+        self.redraw()
+        with contextlib.suppress(Exception):
+            signal.signal(signal.SIGWINCH, self._resized)
+        # However this run ends - finished, interrupted, or thrown out by an
+        # error - the window must go back to scrolling in full, or the shell
+        # inherits a terminal that uses only its top half.
+        atexit.register(self.stop)
+
+    def _resized(self, *_):
+        with self.lock:
+            self._reserve()
+        self.redraw()
+
+    def stop(self):
+        """Give the whole window back, or the shell inherits a terminal that
+        scrolls in the top half only."""
+        if not self.enabled:
+            return
+        self.enabled = False
+        with self.lock:
+            sys.stdout.write("\033[r")
+            sys.stdout.write(f"\033[{self.rows};1H\033[2K")
+            sys.stdout.flush()
+
+    def redraw(self):
+        if not self.enabled:
+            return
+        with self.lock:
+            text = self.buf or self.placeholder
+            faint = "" if self.buf else "\033[2m"
+            room = max(0, self.cols - len(self.PROMPT) - 2)
+            text = text[-room:]
+            pad = " " * max(0, room - len(text))
+            sys.stdout.write("\0337")
+            sys.stdout.write(f"\033[{self.rows};1H\033[2K")
+            if USE_COLOUR:
+                sys.stdout.write(
+                    f"\033[48;5;238m\033[38;5;252m {self.PROMPT}"
+                    f"{faint}{text}\033[0m\033[48;5;238m{pad}\033[0m"
+                )
+            else:
+                sys.stdout.write(f" {self.PROMPT}{text}")
+            sys.stdout.write("\0338")
+            sys.stdout.flush()
+
+    def keys(self, submit, stop):
+        """Read what is typed, one key at a time, and hand over whole lines."""
+        if not self.enabled:
+            return
+        fd = sys.stdin.fileno()
+        try:
+            previous = termios.tcgetattr(fd)
+        except Exception:
+            return
+        try:
+            tty.setcbreak(fd)       # cbreak keeps ctrl-c working as a signal
+            while not stop.is_set():
+                if not select.select([fd], [], [], 0.25)[0]:
+                    continue
+                ch = os.read(fd, 1)
+                if not ch:
+                    return
+                if ch in (b"\r", b"\n"):
+                    line, self.buf = self.buf, ""
+                    self.redraw()
+                    submit(line.strip())
+                elif ch in (b"\x7f", b"\b"):
+                    self.buf = self.buf[:-1]
+                    self.redraw()
+                elif ch == b"\x15":                       # ctrl-u clears
+                    self.buf = ""
+                    self.redraw()
+                elif ch == b"\x1b":                       # arrow keys etc.
+                    while select.select([fd], [], [], 0.02)[0]:
+                        os.read(fd, 1)
+                elif ch >= b" " or ch[0] >= 0x80:
+                    self._raw += ch
+                    try:
+                        self.buf += self._raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        continue            # wait for the rest of the letter
+                    self._raw = b""
+                    self.redraw()
+        finally:
+            with contextlib.suppress(Exception):
+                termios.tcsetattr(fd, termios.TCSADRAIN, previous)
+
+
 class Screen:
     """One writer for the whole room, so concurrent members cannot interleave
     half-lines into each other."""
 
-    def __init__(self, colours, shades):
+    def __init__(self, colours, shades, composer=None):
         self.lock = threading.Lock()
         self.colours = colours
         self.shades = shades
+        self.composer = composer or Composer(False)
+
+    def _emit(self, lines):
+        with self.lock:
+            sys.stdout.write("".join(line + "\n" for line in lines))
+            sys.stdout.flush()
+            self.composer.redraw()
 
     def say(self, text=""):
-        with self.lock:
-            print(text, flush=True)
+        self._emit([text])
 
     def message(self, sender, recipient, body, cap):
         shade = self.shades.get(sender, SHADES[0])
@@ -740,20 +862,16 @@ class Screen:
                   for line in wrapped(body)]
         if clipped:
             lines.append(band(clipped, shade, QUIET_ON_SHADE, accent))
-        with self.lock:
-            print("", flush=True)
-            for line in lines:
-                print(line, flush=True)
+        self._emit([""] + lines)
 
     def note(self, who, text):
         """What a member said to us, as against what it sent the room: the
         same band, quieter, so it is clearly not part of the conversation."""
         shade = self.shades.get(who, SHADES[0])
         accent = self.colours.get(who, 37)
-        with self.lock:
-            for line in wrapped(text, indent=""):
-                print(band(f"{who}: {line}" if line else "", shade,
-                           QUIET_ON_SHADE, accent), flush=True)
+        self._emit([band(f"{who}: {line}" if line else "", shade,
+                         QUIET_ON_SHADE, accent)
+                    for line in wrapped(text, indent="")])
 
 
 class Budget:
@@ -964,7 +1082,12 @@ def run_live(a, leader, team, ctx_brief, roster_text, task):
     }
     colours[HUMAN] = 97          # bright white: you are not one of the agents
     shades[HUMAN] = 236
-    screen = Screen(colours, shades)
+    typing = Composer(
+        enabled=not a.no_human and sys.stdin.isatty() and sys.stdout.isatty(),
+        placeholder=f"type to {leader.name}, @name for someone else, "
+                    f"ctrl-c to stop",
+    )
+    screen = Screen(colours, shades, typing)
     stop = threading.Event()
     # One turn is held back so the leader can always write the result, even if
     # the room is cut off mid-thought.
@@ -1012,12 +1135,16 @@ def run_live(a, leader, team, ctx_brief, roster_text, task):
             target=question_watcher, args=(stop, a.room, screen.say),
             daemon=True))
         threads.append(threading.Thread(
-            target=typing_loop,
-            args=(stop, screen, leader.name, names), daemon=True))
+            target=typing.keys,
+            args=(lambda line: deliver(line, screen, leader.name, names),
+                  stop),
+            daemon=True))
     for m in everyone:
         th = threading.Thread(target=member_loop, args=(m, ctx), daemon=True)
         member_threads.append(th)
         threads.append(th)
+
+    typing.start()          # reserve the bottom row before anything scrolls
     for t in threads:
         t.start()
 
@@ -1046,6 +1173,7 @@ def run_live(a, leader, team, ctx_brief, roster_text, task):
         interrupted = True
 
     if interrupted:
+        typing.stop()
         screen.say("")
         screen.say(paint("=== stopped ===", 33, bold=True))
         screen.say(dim(f"Full conversation:  {os.path.join(HERE, 'tunnel')} "
@@ -1054,6 +1182,7 @@ def run_live(a, leader, team, ctx_brief, roster_text, task):
 
     # Let the feed drain so nothing said at the end is lost.
     time.sleep(1.0)
+    typing.stop()        # the typing is over; give the window back
 
     if final:
         who, out = final[0]
@@ -1192,9 +1321,14 @@ def run_turns(a, leader, team, brief_for, task):
         names = [m.name for m in everyone]
         threading.Thread(target=question_watcher,
                          args=(stop, a.room, print), daemon=True).start()
-        threading.Thread(target=typing_loop,
-                         args=(stop, plain, leader.name, names),
-                         daemon=True).start()
+        bare = Composer(enabled=sys.stdin.isatty() and sys.stdout.isatty(),
+                        placeholder=f"type to {leader.name}")
+        plain.composer = bare
+        bare.start()
+        threading.Thread(
+            target=bare.keys,
+            args=(lambda line: deliver(line, plain, leader.name, names), stop),
+            daemon=True).start()
         print(f"type to chime in (goes to {leader.name}), @name for someone "
               f"else\n")
 

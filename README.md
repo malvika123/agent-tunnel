@@ -219,9 +219,10 @@ Put a cheaper model on the low rung and cost drops as well as reasoning.
 
 ## Chiming in
 
-You are in the room, not just watching it. Type at any time and your line goes
-to the leader as a message from `you`; `@critic some text` reaches someone else
-instead. Members are told that a message from `you` comes from the person the
+There is a line to type on, pinned to the bottom of the window. The
+conversation scrolls above it; what you are writing stays put. Press Enter and
+it goes to the leader as a message from `you`; `@critic some text` reaches
+someone else instead. Members are told that a message from `you` comes from the person the
 work is for, and that it outranks their brief.
 
 If a question is open, what you type answers that instead — one place to type,
