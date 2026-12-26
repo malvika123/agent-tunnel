@@ -722,6 +722,7 @@ class Composer:
         self.placeholder = placeholder
         self.lock = threading.RLock()
         self.rows, self.cols = 24, 88
+        self.started = False
         self._raw = b""
 
     def _measure(self):
@@ -742,6 +743,7 @@ class Composer:
             return
         with self.lock:
             self._reserve()
+            self.started = True
         self.redraw()
         with contextlib.suppress(Exception):
             signal.signal(signal.SIGWINCH, self._resized)
@@ -751,6 +753,7 @@ class Composer:
         atexit.register(self.stop)
 
     def _resized(self, *_):
+        """The window changed size, so the rows we own have moved."""
         with self.lock:
             self._reserve()
         self.redraw()
@@ -761,6 +764,7 @@ class Composer:
         if not self.enabled:
             return
         self.enabled = False
+        self.started = False
         with self.lock:
             sys.stdout.write("\033[r")
             for offset in (2, 1, 0):
@@ -769,7 +773,7 @@ class Composer:
             sys.stdout.flush()
 
     def redraw(self):
-        if not self.enabled:
+        if not self.enabled or not self.started:
             return
         with self.lock:
             width = max(20, min(self.cols - 1, 160))
@@ -951,6 +955,12 @@ def feed_loop(room, stop, screen, cap, start_id):
         for m in fresh:
             screen.message(m["sender"], m["recipient"], m["body"], cap)
             last = m["id"]
+        # Redraw every tick, not only after our own output. Anything that
+        # writes to the terminal without going through here - a stray print,
+        # a resize, a child that escapes capture - would otherwise leave the
+        # box half-eaten until the next message. A second is quick enough
+        # that it reads as never having gone.
+        screen.composer.redraw()
         ticks += 1
         if ticks % 30 == 0 and not warned:
             open_now = count_fds()
